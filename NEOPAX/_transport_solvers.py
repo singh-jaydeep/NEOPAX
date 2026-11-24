@@ -4062,7 +4062,7 @@ class _RadauSolverConfig(TransportSolver):
         debug_lagged_rebuild_audit: bool = False,
         save_n=None,
     ):
-        n_steps = max(1, int(jnp.ceil((float(t1) - float(t0)) / float(dt))))
+        n_steps = max(1, math.ceil((float(t1) - float(t0)) / float(dt)))
         object.__setattr__(self, "t0", float(t0))
         object.__setattr__(self, "t1", float(t1))
         object.__setattr__(self, "dt", float(dt))
@@ -26663,7 +26663,7 @@ class _ThetaSolverConfig(TransportSolver):
         debug_stage_markers: bool = False,
         save_n=None,
     ):
-        n_steps = max(1, int(jnp.ceil((float(t1) - float(t0)) / float(dt))))
+        n_steps = max(1, math.ceil((float(t1) - float(t0)) / float(dt)))
         object.__setattr__(self, "t0", float(t0))
         object.__setattr__(self, "t1", float(t1))
         object.__setattr__(self, "dt", float(dt))
