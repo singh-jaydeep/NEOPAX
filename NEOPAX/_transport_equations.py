@@ -693,6 +693,10 @@ def build_density_equation(
         )
 
     face_flux_builder.database_geometry_pullback = database_face_geometry_pullback
+    # The flags as given (a configuration list), read before they become arrays,
+    # which are tracers when the equation is built inside a jax trace.
+    evolved = (None if active_species_mask is None
+               else [bool(flag) for flag in active_species_mask])
     if active_species_mask is None:
         active_species_mask = jnp.ones(species.number_species, dtype=bool)
     active_species_mask = jnp.asarray(active_species_mask, dtype=bool)
@@ -702,7 +706,8 @@ def build_density_equation(
         independent_density_mask = independent_density_mask.at[eidx].set(False)
     if density_closure == "fixed_concentrations":
         names = tuple(species.names)
-        frozen = [names[i] for i in species.ion_indices if not bool(active_species_mask[i])]
+        frozen = [] if evolved is None else [names[i] for i in species.ion_indices
+                                             if not evolved[i]]
         if "e" not in names or frozen:
             raise ValueError("density_closure 'fixed_concentrations' needs electrons and every "
                              f"ion density evolved; not evolved: {frozen}")

@@ -131,3 +131,21 @@ def test_energy_is_convected_and_worked_with_the_closures_particle_flux():
     assert close(fixed, _temperature_equation("independent", closed)(state))
     assert not close(fixed[1:], own[1:])
     assert close(fixed[0], own[0])                     # the electrons already move with Gamma_e
+
+
+def test_fixed_concentrations_builds_inside_a_jax_trace():
+    """The equation system is built inside jit by callers that compile the whole
+    transport step; the closure's check reads the configuration's flags."""
+    import jax
+
+    field = SimpleNamespace(r_grid_half=jnp.array([0.0, 0.3, 0.6, 1.0]), Vprime=VPRIME,
+                            Vprime_half=VPRIME_HALF)
+
+    @jax.jit
+    def build_and_use(density):
+        equation = build_density_equation(field, None, None, None, SPECIES,
+                                          active_species_mask=[False, True, True, True],
+                                          density_closure="fixed_concentrations")
+        return equation.independent_density_mask.astype(density.dtype) * density[:, 0]
+
+    assert jnp.allclose(build_and_use(_state().density), jnp.array([0.0, 0.47, 0.45, 0.02]))
