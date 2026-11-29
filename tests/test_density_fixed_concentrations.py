@@ -1,0 +1,99 @@
+"""Density closure ``fixed_concentrations``: n_e evolves with the electron particle
+flux and every ion stays at its fraction of n_e."""
+
+import dataclasses
+from types import SimpleNamespace
+
+import jax.numpy as jnp
+import pytest
+
+from NEOPAX._fem import conservative_update
+from NEOPAX._state import TransportState
+from NEOPAX._transport_equations import (
+    PARTICLE_FLUX_PHYSICAL_TO_STATE,
+    DensityEquation,
+    build_density_equation,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class Species:
+    charge_qp: jnp.ndarray
+    names: tuple[str, ...]
+    ion_indices: tuple[int, ...]
+    number_species: int = 4
+
+
+SPECIES = Species(charge_qp=jnp.array([-1.0, 1.0, 1.0, 2.0]), names=("e", "D", "T", "He"),
+                  ion_indices=(1, 2, 3))
+DR = jnp.array([0.3, 0.3, 0.4])
+VPRIME = jnp.array([0.5, 1.5, 2.6])
+VPRIME_HALF = jnp.array([0.0, 1.0, 2.0, 3.2])
+# Face particle fluxes of each species (state units), all different, so that the
+# independent closure would move the concentrations.
+FACES = jnp.array([[0.0, 0.4, 0.9, 1.1],
+                   [0.0, 0.1, 0.5, 0.2],
+                   [0.0, 0.3, -0.2, 0.6],
+                   [0.0, -0.1, 0.05, 0.3]])
+
+
+def _state():
+    ions = jnp.array([[0.47, 0.40, 0.30], [0.45, 0.41, 0.29], [0.02, 0.015, 0.01]])
+    n_e = jnp.sum(SPECIES.charge_qp[1:, None] * ions, axis=0)
+    density = jnp.concatenate([n_e[None, :], ions])
+    return TransportState(density=density, pressure=density, Er=jnp.zeros(3))
+
+
+def _equation(closure, source=None):
+    return DensityEquation(
+        dr_cells=DR, Vprime=VPRIME, Vprime_half=VPRIME_HALF,
+        flux_model=lambda state: {"Gamma": jnp.zeros_like(state.density)},
+        flux_faces_builder=lambda gamma, mode: FACES,
+        active_species_mask=jnp.ones(4, dtype=bool),
+        independent_density_mask=jnp.array([False, True, True, True]),
+        particle_flux_reconstruction="centered",
+        source_model=None if source is None else (lambda state: source),
+        species=SPECIES, density_closure=closure)
+
+
+def _divergence():
+    return jnp.stack([conservative_update(f, DR, VPRIME, VPRIME_HALF) for f in FACES])
+
+
+def test_ions_follow_the_electron_rate_and_keep_their_concentrations():
+    state = _state()
+    rhs = _equation("fixed_concentrations")(state)
+    rate_e = _divergence()[0]
+    concentration = state.density[1:] / state.density[0]
+    assert jnp.allclose(rhs[0], 0.0)                                   # rebuilt by quasineutrality
+    assert jnp.allclose(rhs[1:], concentration * rate_e)
+    # dn_e/dt from quasineutrality is the electron rate, so d(n_i/n_e)/dt = 0.
+    assert jnp.allclose(jnp.sum(SPECIES.charge_qp[1:, None] * rhs[1:], axis=0), rate_e)
+
+
+def test_independent_closure_moves_each_species_with_its_own_flux():
+    rhs = _equation("independent")(_state())
+    assert jnp.allclose(rhs[0], 0.0)
+    assert jnp.allclose(rhs[1:], _divergence()[1:])
+
+
+def test_ion_sources_enter_as_the_electrons_they_bring():
+    state = _state()
+    source = jnp.array([[0.0, 0.0, 0.0], [0.2, 0.1, 0.0], [0.0, 0.0, 0.0], [0.05, 0.0, 0.0]])
+    rhs = _equation("fixed_concentrations", source)(state)
+    rate_e = _divergence()[0] + jnp.array([0.2 + 2 * 0.05, 0.1, 0.0])
+    assert jnp.allclose(rhs[1:], state.density[1:] / state.density[0] * rate_e)
+    components = _equation("fixed_concentrations", source).debug_components(state)
+    assert jnp.allclose(components["density_rhs"], rhs)
+
+
+def test_fixed_concentrations_needs_every_ion_evolved():
+    field = SimpleNamespace(r_grid_half=jnp.array([0.0, 0.3, 0.6, 1.0]), Vprime=VPRIME,
+                            Vprime_half=VPRIME_HALF)
+    with pytest.raises(ValueError, match="not evolved: \\['He'\\]"):
+        build_density_equation(field, None, None, None, SPECIES,
+                               active_species_mask=jnp.array([True, True, True, False]),
+                               density_closure="fixed_concentrations")
+    with pytest.raises(ValueError, match="unknown density_closure"):
+        build_density_equation(field, None, None, None, SPECIES, density_closure="frozen")
+    assert PARTICLE_FLUX_PHYSICAL_TO_STATE > 0

@@ -348,6 +348,7 @@ class DensityEquation(EquationBase):
     particle_face_closure_mode: str = "reconstructed"
     source_model: callable = dataclasses.field(repr=False, default=None)
     species: object = dataclasses.field(repr=False, default=None)
+    density_closure: str = "independent"
     name: str = "density"
 
     def _mode_requests_face_fluxes(self, mode_value):
@@ -356,6 +357,28 @@ class DensityEquation(EquationBase):
 
     def _use_model_face_particle_fluxes(self):
         return self._mode_requests_face_fluxes(self.particle_flux_reconstruction)
+
+    def _fixed_concentration_rhs(self, state, gamma_divergence, source_rhs):
+        """Density RHS of every species when each ion density is a fixed fraction of n_e.
+
+        The electron density changes at r_e = -(1/V') d(V' Gamma_e)/dr plus
+        the charge-weighted ion sources, sum_i Z_i S_i (the electrons that the
+        ion sources bring); each ion density changes at (n_i / n_e) r_e. By
+        quasineutrality, sum_i Z_i n_i / n_e = 1, so n_e evolves at r_e and the
+        concentrations n_i / n_e do not change. The electron row is returned as
+        r_e; it is masked out like any electron row.
+        """
+        names = tuple(self.species.names)
+        eidx = names.index("e")
+        ion_indices = jnp.asarray(self.species.ion_indices)
+        charge = jnp.asarray(self.species.charge_qp)
+        ion_sources = jnp.sum(
+            jnp.take(charge, ion_indices)[:, None] * jnp.take(source_rhs, ion_indices, axis=0),
+            axis=0,
+        ) / -charge[eidx]
+        rate_e = gamma_divergence[eidx] + ion_sources
+        concentration = state.density / state.density[eidx][None, :]
+        return concentration * rate_e[None, :]
 
     def enforce_dirichlet_boundary_rhs(self, state, density_rhs):
         del state
@@ -398,6 +421,9 @@ class DensityEquation(EquationBase):
         Gamma_faces = Gamma_faces_raw * self.independent_density_mask[:, None]
         gamma_divergence = gamma_divergence_raw * self.independent_density_mask[:, None]
         density_rhs_raw = gamma_divergence_raw + source_rhs
+        if self.density_closure == "fixed_concentrations":
+            density_rhs_raw = self._fixed_concentration_rhs(
+                state, gamma_divergence_raw, source_rhs)
         density_rhs = density_rhs_raw * self.independent_density_mask[:, None]
         return {
             "Gamma_center": Gamma,
@@ -451,6 +477,8 @@ class DensityEquation(EquationBase):
             )
             source_rhs = sum_source_components(source_components, state.density)
         density_rhs = gamma_divergence + source_rhs
+        if self.density_closure == "fixed_concentrations":
+            density_rhs = self._fixed_concentration_rhs(state, gamma_divergence, source_rhs)
         return density_rhs * self.independent_density_mask[:, None]
 
 # --- Factory function to build DensityEquation up front ---
@@ -468,7 +496,21 @@ def build_density_equation(
     particle_face_closure_mode="reconstructed",
     density_floor=DEFAULT_TRANSPORT_DENSITY_FLOOR,
     temperature_floor=DEFAULT_TRANSPORT_TEMPERATURE_FLOOR,
+    density_closure="independent",
 ):
+    """Build the density equation.
+
+    ``density_closure``: ``"independent"`` evolves each species with its own
+    particle flux and source; ``"fixed_concentrations"`` evolves n_e with the
+    electron particle flux (and the electrons the ion sources bring) and holds
+    every ion at its fraction of n_e, which needs every ion density evolved.
+    The flux model, and so the temperature and E_r equations, keep each
+    species' own fluxes in both closures.
+    """
+    density_closure = str(density_closure).strip().lower()
+    if density_closure not in {"independent", "fixed_concentrations"}:
+        raise ValueError(f"unknown density_closure {density_closure!r}; "
+                         "use 'independent' or 'fixed_concentrations'")
     dr_cells = jnp.diff(field.r_grid_half)
     Vprime = field.Vprime
     Vprime_half = field.Vprime_half
@@ -629,6 +671,12 @@ def build_density_equation(
     if hasattr(species, "names") and "e" in tuple(species.names):
         eidx = tuple(species.names).index("e")
         independent_density_mask = independent_density_mask.at[eidx].set(False)
+    if density_closure == "fixed_concentrations":
+        names = tuple(species.names)
+        frozen = [names[i] for i in species.ion_indices if not bool(active_species_mask[i])]
+        if "e" not in names or frozen:
+            raise ValueError("density_closure 'fixed_concentrations' needs electrons and every "
+                             f"ion density evolved; not evolved: {frozen}")
     return DensityEquation(
         dr_cells=dr_cells,
         Vprime=Vprime,
@@ -643,6 +691,7 @@ def build_density_equation(
         particle_flux_reconstruction=str(particle_flux_reconstruction),
         particle_face_closure_mode=str(particle_face_closure_mode),
         species=species,
+        density_closure=density_closure,
     )
 
 # --- Example built-in equation: Pressure evolution ---
@@ -1750,6 +1799,7 @@ def build_equation_system(
             particle_face_closure_mode=density_particle_face_closure_mode,
             density_floor=density_floor,
             temperature_floor=temperature_floor,
+            density_closure=equations_cfg.get("density_closure", "independent"),
         ))
     if any(eqn_flags["temperature"]):
         equations_to_evolve.append(build_temperature_equation(
