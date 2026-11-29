@@ -297,6 +297,35 @@ class TransportLaggedResponse:
     flux_response: object = dataclasses.field(repr=False, default=None)
 
 
+_PARTICLE_FLUX_KEYS = ("Gamma", "Gamma_neo", "Gamma_turb", "Gamma_classical")
+
+
+def _fluxes_with_fixed_concentrations(fluxes, state, species):
+    """Particle fluxes of every species replaced by c_s Gamma_e, with c_s = n_s / n_e.
+
+    Under the density closure ``fixed_concentrations`` the particles of species
+    s move with c_s Gamma_e, not with the flux model's Gamma_s; the energy they
+    carry and the work E_r does on them follow that flux. Each of the total,
+    neoclassical, turbulent and classical particle fluxes is replaced, at cell
+    centres and on faces (c_s averaged to the faces). Other entries are kept.
+    """
+    if not isinstance(fluxes, dict):
+        return fluxes
+    eidx = tuple(species.names).index("e")
+    concentration = state.density / state.density[eidx][None, :]
+    by_size = {concentration.shape[-1]: concentration,
+               concentration.shape[-1] + 1: jax.vmap(faces_from_cell_centered)(concentration)}
+    out = dict(fluxes)
+    for key in _PARTICLE_FLUX_KEYS:
+        for name in (key, f"{key}_faces"):
+            value = out.get(name)
+            if value is None or jnp.ndim(value) != 2:
+                continue
+            value = jnp.asarray(value)
+            out[name] = by_size[value.shape[-1]] * value[eidx][None, :]
+    return out
+
+
 def _flux_has_key(fluxes, key):
     return isinstance(fluxes, dict) and key in fluxes and fluxes.get(key, None) is not None
 
@@ -721,6 +750,7 @@ class TemperatureEquation(EquationBase):
     work_term_reconstruction: str = "center"
     source_model: callable = dataclasses.field(repr=False, default=None)
     species: object = dataclasses.field(repr=False, default=None)
+    density_closure: str = "independent"
     name: str = "temperature"
 
     def _mode_requests_face_fluxes(self, mode_value):
@@ -793,6 +823,9 @@ class TemperatureEquation(EquationBase):
                 else None
             )
         )
+        if self.density_closure == "fixed_concentrations":
+            fluxes = _fluxes_with_fixed_concentrations(fluxes, state, self.species)
+            face_fluxes = _fluxes_with_fixed_concentrations(face_fluxes, state, self.species)
         q_center = _get_center_flux(fluxes, "Q")
         Q = HEAT_FLUX_PHYSICAL_TO_STATE * q_center if q_center is not None else None
         temperature_ghost = self.temperature_ghost_builder(state.temperature)
@@ -901,6 +934,9 @@ class TemperatureEquation(EquationBase):
                 else None
             )
         )
+        if self.density_closure == "fixed_concentrations":
+            fluxes = _fluxes_with_fixed_concentrations(fluxes, state, self.species)
+            face_fluxes = _fluxes_with_fixed_concentrations(face_fluxes, state, self.species)
         q_center = _get_center_flux(fluxes, "Q")
         Q = HEAT_FLUX_PHYSICAL_TO_STATE * q_center if q_center is not None else None
         temperature_ghost = self.temperature_ghost_builder(state.temperature)
@@ -1078,7 +1114,15 @@ def build_temperature_equation(
     reconstruction="linear",
     density_floor=DEFAULT_TRANSPORT_DENSITY_FLOOR,
     temperature_floor=DEFAULT_TRANSPORT_TEMPERATURE_FLOOR,
+    density_closure="independent",
 ):
+    """Build the temperature (pressure) equation.
+
+    With ``density_closure = "fixed_concentrations"`` the convective energy
+    flux T_s Gamma_s and the work Z_s e Gamma_s E_r use c_s Gamma_e, the flux
+    with which that closure moves the species' particles, in place of the flux
+    model's Gamma_s; the conducted heat flux is unchanged.
+    """
     dr_cells = jnp.diff(field.r_grid_half)
     Vprime = field.Vprime
     Vprime_half = field.Vprime_half
@@ -1237,6 +1281,7 @@ def build_temperature_equation(
         work_term_reconstruction=str(work_term_reconstruction).strip().lower(),
         convection_reconstruction=str(convection_reconstruction),
         heat_flux_reconstruction=str(heat_flux_reconstruction),
+        density_closure=str(density_closure).strip().lower(),
     )
 
 # --- Example built-in equation: Electric field (Er) evolution ---
@@ -1819,6 +1864,7 @@ def build_equation_system(
             include_work_term=include_work_term,
             work_term_reconstruction=work_term_reconstruction,
             convection_reconstruction=convection_reconstruction,
+            density_closure=equations_cfg.get("density_closure", "independent"),
             heat_flux_reconstruction=heat_flux_reconstruction,
             density_floor=density_floor,
             temperature_floor=temperature_floor,

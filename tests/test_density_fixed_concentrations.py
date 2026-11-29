@@ -97,3 +97,37 @@ def test_fixed_concentrations_needs_every_ion_evolved():
     with pytest.raises(ValueError, match="unknown density_closure"):
         build_density_equation(field, None, None, None, SPECIES, density_closure="frozen")
     assert PARTICLE_FLUX_PHYSICAL_TO_STATE > 0
+
+
+def _temperature_equation(closure, fluxes):
+    from NEOPAX._transport_equations import TemperatureEquation
+
+    return TemperatureEquation(
+        dr_cells=DR, Vprime=VPRIME, Vprime_half=VPRIME_HALF,
+        flux_model=lambda state: fluxes,
+        flux_faces_builder=lambda flux, mode="centered": jnp.concatenate(
+            [jnp.zeros_like(flux[:, :1]), 0.5 * (flux[:, 1:] + flux[:, :-1]), flux[:, -1:]],
+            axis=1),
+        temperature_ghost_builder=lambda T: jnp.concatenate([T[:, :1], T, T[:, -1:]], axis=1),
+        charge_qp=SPECIES.charge_qp, active_species_mask=jnp.ones(4, dtype=bool),
+        heat_flux_reconstruction="centered", convection_reconstruction="centered",
+        species=SPECIES, density_closure=closure)
+
+
+def test_energy_is_convected_and_worked_with_the_closures_particle_flux():
+    """Under fixed concentrations the convective energy flux and the E_r work of
+    species s use c_s Gamma_e; the conducted heat flux is the flux model's."""
+    state = dataclasses.replace(_state(), Er=jnp.array([-2.0, -5.0, -3.0]))
+    state = dataclasses.replace(state, pressure=state.density * jnp.array([[9.0, 7.0, 4.0]]))
+    gamma_neo = jnp.array([[0.3, 0.6, 0.8], [0.2, 0.5, 0.1], [0.4, -0.1, 0.3], [-0.2, 0.1, 0.4]])
+    gamma_turb = jnp.array([[0.1, 0.2, 0.2], [0.3, 0.1, 0.0], [0.0, 0.2, 0.1], [0.1, 0.0, -0.1]])
+    fluxes = {"Q": jnp.ones((4, 3)), "Gamma": gamma_neo + gamma_turb, "Gamma_neo": gamma_neo,
+              "Gamma_turb": gamma_turb}
+    c = state.density / state.density[0]
+    closed = {"Q": fluxes["Q"], **{k: c * v[0] for k, v in fluxes.items() if k != "Q"}}
+    fixed = _temperature_equation("fixed_concentrations", fluxes)(state)
+    own = _temperature_equation("independent", fluxes)(state)
+    close = lambda a, b: jnp.allclose(a, b, rtol=1e-12, atol=0.0)  # noqa: E731 (values ~1e-19)
+    assert close(fixed, _temperature_equation("independent", closed)(state))
+    assert not close(fixed[1:], own[1:])
+    assert close(fixed[0], own[0])                     # the electrons already move with Gamma_e
